@@ -6,8 +6,10 @@ namespace NotificationCompass\Support;
 
 use Illuminate\Contracts\Cache\Repository;
 use NotificationCompass\Contracts\NotificationPreferenceCache;
+use NotificationCompass\Resolution\NotificationDecisionReason;
 use NotificationCompass\Resolution\ResolvedPreference;
 use NotificationCompass\ValueObjects\NotificationContext;
+use NotificationCompass\ValueObjects\NotificationContextPreferenceMode;
 
 final class LaravelNotificationPreferenceCache implements NotificationPreferenceCache
 {
@@ -30,7 +32,24 @@ final class LaravelNotificationPreferenceCache implements NotificationPreference
 
         $preference = $this->cache->get($this->key($notifiable, $notificationKey, $channel, $context));
 
-        return $preference instanceof ResolvedPreference ? $preference : null;
+        if ($preference instanceof ResolvedPreference) {
+            return $preference;
+        }
+
+        if (! is_array($preference) || ! is_bool($preference['enabled'] ?? null)
+            || ! is_bool($preference['mandatory'] ?? null) || ! is_string($preference['reason'] ?? null)
+            || ! array_key_exists('mode', $preference)) {
+            return null;
+        }
+
+        $reason = NotificationDecisionReason::tryFrom($preference['reason']);
+        $mode = is_string($preference['mode']) ? NotificationContextPreferenceMode::tryFrom($preference['mode']) : null;
+
+        if ($reason === null || ($preference['mode'] !== null && $mode === null)) {
+            return null;
+        }
+
+        return new ResolvedPreference($preference['enabled'], $reason, $preference['mandatory'], $mode);
     }
 
     public function put(
@@ -46,7 +65,12 @@ final class LaravelNotificationPreferenceCache implements NotificationPreference
 
         $this->cache->put(
             $this->key($notifiable, $notificationKey, $channel, $context),
-            $preference,
+            [
+                'enabled' => $preference->enabled,
+                'reason' => $preference->reason->value,
+                'mandatory' => $preference->mandatory,
+                'mode' => $preference->mode?->value,
+            ],
             $this->ttl,
         );
     }

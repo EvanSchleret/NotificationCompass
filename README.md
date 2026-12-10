@@ -10,6 +10,8 @@ NotificationCompass follows the v1.x API contract. Breaking changes are reserved
 
 ## Installation
 
+The development version supports Laravel 12 on PHP 8.2 or later and Laravel 13 on PHP 8.3 or later. The latest release, v1.0.1, supports Laravel 11 and 12.
+
 Install the latest v1.x release with Composer:
 
 ```bash

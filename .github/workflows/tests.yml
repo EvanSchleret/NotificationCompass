@@ -12,12 +12,15 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - laravel: 11
-            php: '8.2'
-            testbench: '^9.0'
           - laravel: 12
-            php: '8.3'
+            php: '8.2'
             testbench: '^10.0'
+          - laravel: 13
+            php: '8.3'
+            testbench: '^11.0'
+          - laravel: 13
+            php: '8.4'
+            testbench: '^11.0'
 
     steps:
       - uses: actions/checkout@v4
@@ -29,12 +32,7 @@ jobs:
           coverage: none
 
       - run: composer require --dev "orchestra/testbench:${{ matrix.testbench }}" --no-update
-      - name: Install Laravel 11 compatibility dependencies
-        if: matrix.laravel == 11
-        run: composer update --prefer-dist --no-interaction --with-all-dependencies --no-blocking
-
-      - name: Install Laravel 12 dependencies
-        if: matrix.laravel == 12
+      - name: Install Laravel dependencies
         run: composer update --prefer-dist --no-interaction --with-all-dependencies
       - run: composer test
       - run: composer validate --no-check-publish --no-interaction
