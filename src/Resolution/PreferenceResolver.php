@@ -4,6 +4,9 @@ declare(strict_types=1);
 
 namespace NotificationCompass\Resolution;
 
+use Generator;
+use NotificationCompass\Contracts\BulkNotificationContextPreferenceStore;
+use NotificationCompass\Contracts\BulkNotificationPreferenceStore;
 use NotificationCompass\Contracts\NotificationPreferenceStore;
 use NotificationCompass\Contracts\NotificationPreferenceCache;
 use NotificationCompass\Contracts\NotificationContextPreferenceStore;
@@ -49,12 +52,55 @@ final readonly class PreferenceResolver
         return $preference;
     }
 
+    public function resolveAll(
+        object $notifiable,
+        ?NotificationContext $context,
+        NotificationPreferenceStore $preferences,
+        bool $includeExplicit = false,
+    ): Generator {
+        $indexed = $preferences instanceof BulkNotificationPreferenceStore
+            ? $preferences->indexed($notifiable, $context)
+            : null;
+        $policies = $context !== null && $this->contextPreferences instanceof BulkNotificationContextPreferenceStore
+            ? $this->contextPreferences->indexed($context)
+            : null;
+
+        foreach ($this->definitions->all() as $definition) {
+            if (! $definition->supportsContext($context)) {
+                continue;
+            }
+
+            foreach ($definition->channels as $channel) {
+                $resolved = $this->resolveWithoutCache(
+                    $notifiable,
+                    $definition->key,
+                    $channel,
+                    $context,
+                    $preferences,
+                    $indexed,
+                    $policies,
+                );
+
+                $explicit = null;
+                if ($includeExplicit) {
+                    $explicit = $indexed === null
+                        ? $preferences->get($notifiable, $definition->key, $channel, $context)
+                        : ($indexed[$context?->key() ?? ''][$definition->key][$channel] ?? null);
+                }
+
+                yield [$definition, $channel, $resolved, $explicit];
+            }
+        }
+    }
+
     private function resolveWithoutCache(
         object $notifiable,
         string $notificationKey,
         string $channel,
         ?NotificationContext $context,
         NotificationPreferenceStore $preferences,
+        ?array $indexed = null,
+        ?array $policies = null,
     ): ResolvedPreference {
         $definition = $this->definitions->get($notificationKey);
 
@@ -66,17 +112,25 @@ final readonly class PreferenceResolver
             return new ResolvedPreference(true, NotificationDecisionReason::MANDATORY, true);
         }
 
-        $contextPreference = $this->contextPreference($context, $notificationKey, $channel);
+        $contextPreference = $policies === null
+            ? $this->contextPreference($context, $notificationKey, $channel)
+            : ($policies[$notificationKey][$channel] ?? null);
         if ($contextPreference?->mode === NotificationContextPreferenceMode::ENFORCED) {
             return $this->resolvedContextPreference($contextPreference);
         }
 
-        $userContextPreference = $preferences->get($notifiable, $notificationKey, $channel, $context);
-        if ($userContextPreference !== null && $context !== null) {
-            return new ResolvedPreference($userContextPreference, NotificationDecisionReason::USER_CONTEXT);
+        if ($context !== null) {
+            $userContextPreference = $indexed === null
+                ? $preferences->get($notifiable, $notificationKey, $channel, $context)
+                : ($indexed[$context->key()][$notificationKey][$channel] ?? null);
+            if ($userContextPreference !== null) {
+                return new ResolvedPreference($userContextPreference, NotificationDecisionReason::USER_CONTEXT);
+            }
         }
 
-        $globalPreference = $preferences->get($notifiable, $notificationKey, $channel, null);
+        $globalPreference = $indexed === null
+            ? $preferences->get($notifiable, $notificationKey, $channel, null)
+            : ($indexed[''][$notificationKey][$channel] ?? null);
         if ($globalPreference !== null) {
             return new ResolvedPreference($globalPreference, NotificationDecisionReason::USER_GLOBAL);
         }
@@ -111,6 +165,11 @@ final readonly class PreferenceResolver
         }
 
         return new ResolvedPreference($this->packageDefault, NotificationDecisionReason::PACKAGE_DEFAULT);
+    }
+
+    public function isEnforced(NotificationContext $context, string $notificationKey, string $channel): bool
+    {
+        return $this->contextPreference($context, $notificationKey, $channel)?->mode === NotificationContextPreferenceMode::ENFORCED;
     }
 
     private function contextPreference(

@@ -9,6 +9,7 @@ use Illuminate\Contracts\Cache\Factory as CacheFactory;
 use Illuminate\Contracts\Events\Dispatcher;
 use Illuminate\Notifications\Events\NotificationSending;
 use Illuminate\Support\ServiceProvider;
+use NotificationCompass\Console\ValidateNotificationConfiguration;
 use NotificationCompass\Contracts\NotificationContextAuthorizer;
 use NotificationCompass\Contracts\NotificationContextPolicyAuthorizer;
 use NotificationCompass\Contracts\NotificationContextPreferenceStore;
@@ -140,6 +141,10 @@ final class NotificationCompassServiceProvider extends ServiceProvider
 
     public function boot(): void
     {
+        if ($this->app->runningInConsole()) {
+            $this->commands([ValidateNotificationConfiguration::class]);
+        }
+
         $this->registerConfiguredDefinitions();
         $this->loadMigrationsFrom(__DIR__ . '/../database/migrations');
         $this->app['events']->listen(NotificationSending::class, NotificationSendingListener::class);

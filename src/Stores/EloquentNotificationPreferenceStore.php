@@ -7,7 +7,7 @@ namespace NotificationCompass\Stores;
 use Illuminate\Container\Container;
 use Illuminate\Database\Eloquent\Model;
 use InvalidArgumentException;
-use NotificationCompass\Contracts\MutableNotificationPreferenceStore;
+use NotificationCompass\Contracts\BulkNotificationPreferenceStore;
 use NotificationCompass\Contracts\InspectableNotificationPreferenceStore;
 use NotificationCompass\Contracts\NotificationPreferenceCache;
 use NotificationCompass\Definitions\NotificationDefinition;
@@ -17,7 +17,7 @@ use NotificationCompass\Events\NotificationPreferenceChangeType;
 use NotificationCompass\Models\NotificationPreference;
 use NotificationCompass\ValueObjects\NotificationContext;
 
-final class EloquentNotificationPreferenceStore implements MutableNotificationPreferenceStore, InspectableNotificationPreferenceStore
+final class EloquentNotificationPreferenceStore implements BulkNotificationPreferenceStore, InspectableNotificationPreferenceStore
 {
     private readonly ?NotificationPreferenceCache $cache;
 
@@ -49,40 +49,7 @@ final class EloquentNotificationPreferenceStore implements MutableNotificationPr
         bool $enabled,
         ?NotificationContext $context,
     ): void {
-        $query = NotificationPreference::query()
-            ->where($this->identity($notifiable))
-            ->where('notification_key', $notificationKey)
-            ->where('channel', $channel)
-            ->where('context_key', $this->contextKey($context));
-        $previous = $query->first();
-
-        if ($previous?->enabled === $enabled) {
-            return;
-        }
-
-        $definition = $this->definition($notificationKey);
-
-        NotificationPreference::query()->updateOrCreate(
-            [
-                ...$this->identity($notifiable),
-                'notification_key' => $notificationKey,
-                'channel' => $channel,
-                'context_key' => $this->contextKey($context),
-            ],
-            ['enabled' => $enabled],
-        );
-        $this->cache?->invalidateNotifiable($notifiable);
-        event(new NotificationPreferenceChanged(
-            notifiable: $notifiable,
-            context: $context,
-            definition: $definition,
-            channel: $channel,
-            oldValue: $previous?->enabled,
-            newValue: $enabled,
-            change: $previous === null
-                ? NotificationPreferenceChangeType::CREATED
-                : NotificationPreferenceChangeType::MODIFIED,
-        ));
+        $this->publish($notifiable, [$this->write($notifiable, $notificationKey, $channel, $enabled, $context)]);
     }
 
     public function forget(
@@ -91,29 +58,92 @@ final class EloquentNotificationPreferenceStore implements MutableNotificationPr
         string $channel,
         ?NotificationContext $context,
     ): void {
-        $query = NotificationPreference::query()
-            ->where($this->identity($notifiable))
-            ->where('notification_key', $notificationKey)
-            ->where('channel', $channel)
-            ->where('context_key', $this->contextKey($context));
-        $previous = $query->first();
+        $this->publish($notifiable, [$this->write($notifiable, $notificationKey, $channel, null, $context)]);
+    }
 
-        if ($previous === null) {
-            return;
+    public function update(object $notifiable, array $changes, ?NotificationContext $context): void
+    {
+        $connection = (new NotificationPreference())->getConnection();
+        $connection->transaction(function () use ($connection, $notifiable, $changes, $context): void {
+            $events = [];
+            foreach ($changes as $key => $channels) {
+                foreach ($channels as $channel => $enabled) {
+                    $events[] = $this->write($notifiable, (string) $key, (string) $channel, $enabled, $context);
+                }
+            }
+
+            $connection->afterCommit(fn () => $this->publish($notifiable, $events));
+        });
+    }
+
+    private function write(
+        object $notifiable,
+        string $notificationKey,
+        string $channel,
+        ?bool $enabled,
+        ?NotificationContext $context,
+    ): ?NotificationPreferenceChanged {
+        $identity = [
+            ...$this->identity($notifiable),
+            'notification_key' => $notificationKey,
+            'channel' => $channel,
+            'context_key' => $this->contextKey($context),
+        ];
+        $query = NotificationPreference::query()->where($identity);
+        $previous = $query->first()?->enabled;
+
+        if ($previous === $enabled) {
+            return null;
         }
 
         $definition = $this->definition($notificationKey);
-        $query->delete();
-        $this->cache?->invalidateNotifiable($notifiable);
-        event(new NotificationPreferenceChanged(
+        if ($enabled === null) {
+            $query->delete();
+        } else {
+            NotificationPreference::query()->updateOrCreate($identity, ['enabled' => $enabled]);
+        }
+
+        return new NotificationPreferenceChanged(
             notifiable: $notifiable,
             context: $context,
             definition: $definition,
             channel: $channel,
-            oldValue: $previous->enabled,
-            newValue: null,
-            change: NotificationPreferenceChangeType::RESET,
-        ));
+            oldValue: $previous,
+            newValue: $enabled,
+            change: match (true) {
+                $enabled === null => NotificationPreferenceChangeType::RESET,
+                $previous === null => NotificationPreferenceChangeType::CREATED,
+                default => NotificationPreferenceChangeType::MODIFIED,
+            },
+        );
+    }
+
+    private function publish(object $notifiable, array $events): void
+    {
+        $events = array_filter($events);
+        if ($events === []) {
+            return;
+        }
+
+        $this->cache?->invalidateNotifiable($notifiable);
+        foreach ($events as $event) {
+            event($event);
+        }
+    }
+
+    public function indexed(object $notifiable, ?NotificationContext $context): array
+    {
+        $rows = NotificationPreference::query()
+            ->where($this->identity($notifiable))
+            ->whereIn('context_key', $context === null ? [''] : ['', $context->key()])
+            ->get(['context_key', 'notification_key', 'channel', 'enabled']);
+
+        $preferences = [];
+        foreach ($rows as $row) {
+            $preferences[$row->context_key][$row->notification_key][$row->channel] = $row->enabled;
+        }
+
+        return $preferences;
     }
 
     public function all(object $notifiable, ?NotificationContext $context = null): array

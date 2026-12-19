@@ -21,6 +21,8 @@ use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Schema;
 use NotificationCompass\Concerns\HasNotificationPreferences;
 use NotificationCompass\Contracts\NotificationContextAuthorizer;
+use NotificationCompass\Contracts\NotificationPreferenceCache;
+use NotificationCompass\Contracts\MutableNotificationPreferenceStore;
 use NotificationCompass\Contracts\NotificationContextPolicyAuthorizer;
 use NotificationCompass\Contracts\MutableNotificationContextPreferenceStore;
 use NotificationCompass\Contracts\NotificationDeliveryDecisionCustomizer;
@@ -148,6 +150,255 @@ final class EloquentNotificationPreferenceStoreTest extends TestCase
         $this->app->make(NotificationFactory::class)->extend('test', static fn (): TestChannel => new TestChannel());
         $this->app->make(NotificationFactory::class)->extend('test_secondary', static fn (): TestChannel => new TestChannel());
         TestChannel::$sent = 0;
+    }
+
+    public function test_bulk_reads_have_a_constant_query_count_and_preserve_resolution(): void
+    {
+        $user = TestUser::query()->create();
+        $manager = $user->notificationPreferences();
+        $context = new NotificationContext('organization', 10);
+        $manager->disable('event.booking_created', 'database');
+        $manager->enable('event.booking_created', 'mail', $context);
+        $manager->enable('event.contextual', 'mail', $context);
+        $this->app->make(MutableNotificationContextPreferenceStore::class)->set(
+            $context, 'event.contextual', 'mail', false, NotificationContextPreferenceMode::ENFORCED,
+        );
+
+        DB::enableQueryLog();
+        foreach (['toArray', 'effectivePreferences', 'inspectPreferences'] as $method) {
+            DB::flushQueryLog();
+            $manager->$method();
+            self::assertCount(1, DB::getQueryLog());
+            DB::flushQueryLog();
+            $manager->$method($context);
+            self::assertCount(2, DB::getQueryLog());
+        }
+        DB::flushQueryLog();
+        $this->app->make(NotificationContextPreferenceManager::class)->inspect($user, $context);
+        self::assertCount(1, DB::getQueryLog());
+        DB::disableQueryLog();
+
+        $data = $manager->toArray($context);
+        self::assertSame($data, json_decode(json_encode($data, JSON_THROW_ON_ERROR), true));
+        $booking = $data['event.booking_created'];
+        self::assertSame('Booking created', $booking['label']);
+        self::assertSame('Email', $booking['channels']['mail']['label']);
+        self::assertTrue($booking['channels']['mail']['explicit']);
+        self::assertFalse($booking['channels']['mail']['inherited']);
+        self::assertTrue($booking['channels']['database']['inherited']);
+        self::assertNull($booking['channels']['database']['explicit']);
+        self::assertFalse($booking['channels']['database']['visible']);
+        self::assertFalse($booking['channels']['database']['enabled']);
+        self::assertSame('user_global', $booking['channels']['database']['source']);
+        $locked = $data['event.contextual']['channels']['mail'];
+        self::assertTrue($locked['explicit']);
+        self::assertFalse($locked['enabled']);
+        self::assertFalse($locked['modifiable']);
+        self::assertSame('enforced', $locked['mode']);
+        self::assertFalse($manager->for('event.contextual', $context)->isModifiable('mail'));
+
+        foreach ($manager->effectivePreferences($context) as $key => $channels) {
+            foreach ($channels as $channel => $resolved) {
+                self::assertEquals($manager->effective($key, $channel, $context), $resolved);
+            }
+        }
+
+        $this->expectException(LogicException::class);
+        $manager->update(['event.contextual' => ['mail' => null]], $context);
+    }
+
+    public function test_non_configurable_channels_are_locked_in_inspection_and_updates(): void
+    {
+        $registry = $this->app->make(NotificationDefinitionRegistry::class);
+        $registry->register(new NotificationDefinition('fixed', ['mail'], configurable: false));
+        $registry->register(new NotificationDefinition('partial', ['mail'], channelOptions: [
+            'mail' => ['configurable' => false],
+        ]));
+        $manager = TestUser::query()->create()->notificationPreferences();
+        foreach (['fixed', 'partial'] as $key) {
+            self::assertFalse($manager->inspectPreferences()[$key]['mail']->isModifiable());
+            self::assertFalse($manager->toArray()[$key]['channels']['mail']['modifiable']);
+        }
+
+        $this->expectException(LogicException::class);
+        $manager->update(['fixed' => ['mail' => false]]);
+    }
+
+    public function test_unsupported_contexts_are_rejected_consistently(): void
+    {
+        $manager = TestUser::query()->create()->notificationPreferences();
+        $context = new NotificationContext('project', 7);
+        foreach (['enable', 'disable', 'reset', 'effective', 'explicit'] as $method) {
+            try {
+                $manager->$method('event.contextual', 'mail', $context);
+                self::fail("Unexpectedly allowed {$method}");
+            } catch (InvalidArgumentException $exception) {
+                self::assertStringContainsString('project', $exception->getMessage());
+            }
+        }
+        self::assertArrayNotHasKey('event.contextual', $manager->toArray($context));
+        self::assertSame([], $manager->explicitPreferences($context));
+    }
+
+    public function test_bulk_update_validates_every_change_before_writing(): void
+    {
+        $manager = TestUser::query()->create()->notificationPreferences();
+        $context = new NotificationContext('project', 7);
+        foreach ([
+            ['missing' => ['mail' => true]],
+            ['security.alert' => ['mail' => false]],
+            ['event.contextual' => ['mail' => true]],
+            ['digest.weekly' => ['mail' => 1]],
+            ['digest.weekly' => ['push' => false]],
+            ['digest.weekly' => 'mail'],
+            ['digest.weekly' => []],
+        ] as $invalid) {
+            try {
+                $manager->update(['event.booking_created' => ['mail' => true]] + $invalid, $context);
+                self::fail('Expected invalid changes to be rejected.');
+            } catch (LogicException) {
+                self::assertSame([], $manager->explicitPreferences($context));
+            }
+        }
+    }
+
+    public function test_bulk_update_invalidates_once_and_publishes_only_real_changes_after_commit(): void
+    {
+        $user = TestUser::query()->create();
+        $cache = $this->createMock(NotificationPreferenceCache::class);
+        $cache->expects(self::once())->method('invalidateNotifiable')->with($user);
+        $this->app->instance(NotificationPreferenceCache::class, $cache);
+        $manager = $user->notificationPreferences();
+        Event::fake([NotificationPreferenceChanged::class]);
+        $changes = [
+            'event.booking_created' => ['mail' => true, 'database' => false],
+            'digest.weekly' => ['mail' => null],
+        ];
+
+        DB::transaction(function () use ($manager, $changes): void {
+            $manager->update($changes);
+            Event::assertNotDispatched(NotificationPreferenceChanged::class);
+        });
+        $manager->update($changes);
+        $manager->update([]);
+        Event::assertDispatchedTimes(NotificationPreferenceChanged::class, 2);
+        self::assertTrue($manager->explicit('event.booking_created', 'mail'));
+        self::assertFalse($manager->explicit('event.booking_created', 'database'));
+    }
+
+    public function test_contextual_batch_resets_and_preserves_omitted_choices(): void
+    {
+        $manager = TestUser::query()->create()->notificationPreferences();
+        $context = new NotificationContext('organization', 7);
+        $manager->enable('event.booking_created', 'mail');
+        $manager->update([
+            'event.booking_created' => ['mail' => false, 'database' => false],
+            'digest.weekly' => ['mail' => true],
+        ], $context);
+        self::assertFalse($manager->effective('event.booking_created', 'mail', $context)->enabled);
+
+        Event::fake([NotificationPreferenceChanged::class]);
+        $manager->update([
+            'event.booking_created' => ['mail' => null],
+            'digest.weekly' => ['mail' => false],
+        ], $context);
+
+        self::assertNull($manager->explicit('event.booking_created', 'mail', $context));
+        self::assertTrue($manager->effective('event.booking_created', 'mail', $context)->enabled);
+        self::assertFalse($manager->explicit('event.booking_created', 'database', $context));
+        self::assertNull($manager->explicit('digest.weekly', 'mail'));
+        Event::assertDispatched(NotificationPreferenceChanged::class, fn ($event) =>
+            $event->change === NotificationPreferenceChangeType::RESET && $event->oldValue === false && $event->newValue === null);
+        Event::assertDispatched(NotificationPreferenceChanged::class, fn ($event) =>
+            $event->change === NotificationPreferenceChangeType::MODIFIED && $event->oldValue === true && $event->newValue === false);
+    }
+
+    public function test_database_failure_rolls_back_the_entire_batch(): void
+    {
+        $cache = $this->createMock(NotificationPreferenceCache::class);
+        $cache->expects(self::never())->method('invalidateNotifiable');
+        $this->app->instance(NotificationPreferenceCache::class, $cache);
+        $manager = TestUser::query()->create()->notificationPreferences();
+        Event::fake([NotificationPreferenceChanged::class]);
+        DB::statement("CREATE TRIGGER reject_database BEFORE INSERT ON notificationcompass_preferences
+            WHEN NEW.channel = 'database' BEGIN SELECT RAISE(ABORT, 'failed write'); END");
+
+        try {
+            $manager->update(['event.booking_created' => ['mail' => true, 'database' => false]]);
+            self::fail('Expected a failed insert.');
+        } catch (\Illuminate\Database\QueryException $exception) {
+            self::assertStringContainsString('failed write', $exception->getMessage());
+        }
+
+        self::assertSame([], $manager->explicitPreferences());
+        Event::assertNotDispatched(NotificationPreferenceChanged::class);
+    }
+
+    public function test_batch_and_settings_authorize_before_using_a_store(): void
+    {
+        $this->app->instance(NotificationContextAuthorizer::class, new DenyingFeatureContextAuthorizer());
+        $manager = TestUser::query()->create()->notificationPreferences();
+        $context = new NotificationContext('organization', 10);
+
+        DB::enableQueryLog();
+        foreach (['toArray', 'update'] as $method) {
+            try {
+                if ($method === 'update') {
+                    $manager->update(['event.contextual' => ['mail' => true]], $context);
+                } else {
+                    $manager->toArray($context);
+                }
+                self::fail('Unauthorized access.');
+            } catch (LogicException $exception) {
+                self::assertStringContainsString('not authorized', $exception->getMessage());
+            }
+        }
+        self::assertSame([], DB::getQueryLog());
+        DB::disableQueryLog();
+    }
+
+    public function test_existing_custom_stores_can_use_the_settings_api(): void
+    {
+        $user = TestUser::query()->create();
+        $store = $this->createMock(MutableNotificationPreferenceStore::class);
+        $store->expects(self::once())->method('set')->with($user, 'event.booking_created', 'mail', false, null);
+        $store->expects(self::once())->method('forget')->with($user, 'digest.weekly', 'mail', null);
+        $store->method('get')->willReturn(false);
+        $this->app->instance(MutableNotificationPreferenceStore::class, $store);
+
+        $manager = $user->notificationPreferences();
+        $manager->update(['event.booking_created' => ['mail' => false], 'digest.weekly' => ['mail' => null]]);
+        $row = $manager->toArray()['event.booking_created']['channels']['mail'];
+        self::assertFalse($row['explicit']);
+        self::assertFalse($row['enabled']);
+    }
+
+    public function test_validation_reports_invalid_flags_and_unknown_notification_behavior(): void
+    {
+        config([
+            'notificationcompass.unknown_notifications' => 'ignore',
+            'notificationcompass.definitions' => ['broken' => ['mandatory' => 'false']],
+        ]);
+
+        $this->artisan('notificationcompass:validate')
+            ->expectsOutputToContain('unknown_notifications')
+            ->expectsOutputToContain('mandatory must be a boolean')
+            ->assertFailed();
+    }
+
+    public function test_configuration_validation_checks_registered_definitions(): void
+    {
+        $this->artisan('notificationcompass:validate')->assertSuccessful();
+        $this->app->make(NotificationDefinitionRegistry::class)->register(new NotificationDefinition(
+            'broken', ['mail'], mandatory: true, optIn: true, notificationClass: 'MissingNotification',
+            channelOptions: ['push' => ['default' => true]],
+        ));
+
+        $this->artisan('notificationcompass:validate')
+            ->expectsOutputToContain('MissingNotification')
+            ->expectsOutputToContain('despite opt_in')
+            ->expectsOutputToContain('Undeclared channel [push]')
+            ->assertFailed();
     }
 
     public function test_context_preferences_are_isolated_and_resettable(): void

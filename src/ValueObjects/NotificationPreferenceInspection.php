@@ -33,7 +33,7 @@ final readonly class NotificationPreferenceInspection
             enabled: $preference->enabled,
             reason: $preference->reason,
             source: $preference->source,
-            modifiable: $preference->isModifiable(),
+            modifiable: $definition->isModifiableFor($channel) && $preference->isModifiable(),
             mandatory: $preference->mandatory,
             mode: $preference->mode,
         );

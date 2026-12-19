@@ -5,6 +5,7 @@ declare(strict_types=1);
 namespace NotificationCompass\Stores;
 
 use Illuminate\Container\Container;
+use NotificationCompass\Contracts\BulkNotificationContextPreferenceStore;
 use NotificationCompass\Contracts\MutableNotificationContextPreferenceStore;
 use NotificationCompass\Contracts\NotificationPreferenceCache;
 use NotificationCompass\Definitions\NotificationDefinition;
@@ -16,7 +17,7 @@ use NotificationCompass\ValueObjects\NotificationContext;
 use NotificationCompass\ValueObjects\NotificationContextPreference;
 use NotificationCompass\ValueObjects\NotificationContextPreferenceMode;
 
-final class EloquentNotificationContextPreferenceStore implements MutableNotificationContextPreferenceStore
+final class EloquentNotificationContextPreferenceStore implements MutableNotificationContextPreferenceStore, BulkNotificationContextPreferenceStore
 {
     private readonly ?NotificationPreferenceCache $cache;
 
@@ -39,6 +40,20 @@ final class EloquentNotificationContextPreferenceStore implements MutableNotific
         return $preference === null
             ? null
             : new NotificationContextPreference($preference->enabled, $preference->mode);
+    }
+
+    public function indexed(NotificationContext $context): array
+    {
+        $rows = NotificationContextPreferenceModel::query()
+            ->where('context_key', $context->key())
+            ->get(['notification_key', 'channel', 'enabled', 'mode']);
+
+        $policies = [];
+        foreach ($rows as $row) {
+            $policies[$row->notification_key][$row->channel] = new NotificationContextPreference($row->enabled, $row->mode);
+        }
+
+        return $policies;
     }
 
     public function set(

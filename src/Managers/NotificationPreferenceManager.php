@@ -4,6 +4,7 @@ declare(strict_types=1);
 
 namespace NotificationCompass\Managers;
 
+use NotificationCompass\Contracts\BulkNotificationPreferenceStore;
 use NotificationCompass\Contracts\MutableNotificationPreferenceStore;
 use NotificationCompass\Contracts\InspectableNotificationPreferenceStore;
 use NotificationCompass\Contracts\NotificationContextAuthorizer;
@@ -33,7 +34,7 @@ final readonly class NotificationPreferenceManager
         ?NotificationContext $context = null,
     ): void {
         $this->assertContextAuthorized($context);
-        $this->assertModifiable($notificationKey, $channel);
+        $this->assertModifiable($notificationKey, $channel, $context);
         $this->store->set($this->notifiable, $notificationKey, $channel, true, $context);
     }
 
@@ -67,48 +68,96 @@ final readonly class NotificationPreferenceManager
         return $this->store->all($this->notifiable, $context);
     }
 
-    public function effectivePreferences(?NotificationContext $context = null): array
+    public function update(array $changes, ?NotificationContext $context = null): void
     {
         $this->assertContextAuthorized($context);
 
+        foreach ($changes as $key => $channels) {
+            if (! is_array($channels) || $channels === []) {
+                throw new InvalidArgumentException("Expected a non-empty channel map for [{$key}].");
+            }
+
+            foreach ($channels as $channel => $enabled) {
+                if ($enabled !== null && ! is_bool($enabled)) {
+                    throw new InvalidArgumentException("Expected true, false or null for [{$key}.{$channel}].");
+                }
+
+                $this->assertModifiable((string) $key, (string) $channel, $context);
+            }
+        }
+
+        if ($changes === []) {
+            return;
+        }
+
+        if ($this->store instanceof BulkNotificationPreferenceStore) {
+            $this->store->update($this->notifiable, $changes, $context);
+
+            return;
+        }
+
+        foreach ($changes as $key => $channels) {
+            foreach ($channels as $channel => $enabled) {
+                if ($enabled === null) {
+                    $this->store->forget($this->notifiable, (string) $key, (string) $channel, $context);
+                } else {
+                    $this->store->set($this->notifiable, (string) $key, (string) $channel, $enabled, $context);
+                }
+            }
+        }
+    }
+
+    public function effectivePreferences(?NotificationContext $context = null): array
+    {
+        $this->assertContextAuthorized($context);
         $preferences = [];
+        $rows = $this->resolver->resolveAll($this->notifiable, $context, $this->store);
 
-        foreach ($this->definitions->all() as $definition) {
-            if (! $definition->supportsContext($context)) {
-                continue;
-            }
-
-            foreach ($definition->channels as $channel) {
-                $preferences[$definition->key][$channel] = $this->effective(
-                    $definition->key,
-                    $channel,
-                    $context,
-                );
-            }
+        foreach ($rows as [$definition, $channel, $resolved]) {
+            $preferences[$definition->key][$channel] = $resolved;
         }
 
         return $preferences;
     }
 
-    /** @return array<string, array<string, NotificationPreferenceInspection>> */
     public function inspectPreferences(?NotificationContext $context = null): array
     {
         $this->assertContextAuthorized($context);
-
         $preferences = [];
+        $rows = $this->resolver->resolveAll($this->notifiable, $context, $this->store);
 
-        foreach ($this->definitions->all() as $definition) {
-            if (! $definition->supportsContext($context)) {
-                continue;
-            }
+        foreach ($rows as [$definition, $channel, $resolved]) {
+            $preferences[$definition->key][$channel] = NotificationPreferenceInspection::fromResolved(
+                $definition,
+                $channel,
+                $resolved,
+            );
+        }
 
-            foreach ($definition->channels as $channel) {
-                $preferences[$definition->key][$channel] = NotificationPreferenceInspection::fromResolved(
-                    $definition,
-                    $channel,
-                    $this->effective($definition->key, $channel, $context),
-                );
-            }
+        return $preferences;
+    }
+
+    public function toArray(?NotificationContext $context = null): array
+    {
+        $this->assertContextAuthorized($context);
+        $preferences = [];
+        $rows = $this->resolver->resolveAll($this->notifiable, $context, $this->store, includeExplicit: true);
+
+        foreach ($rows as [$definition, $channel, $resolved, $explicit]) {
+            $key = $definition->key;
+            $inspection = NotificationPreferenceInspection::fromResolved($definition, $channel, $resolved);
+
+            $preferences[$key] ??= (array) $definition->metadata;
+            $preferences[$key]['channels'][$channel] = [
+                ...(array) $definition->channelMetadata($channel),
+                'enabled' => $resolved->enabled,
+                'explicit' => $explicit,
+                'source' => $resolved->source,
+                'modifiable' => $inspection->modifiable,
+                'mandatory' => $resolved->mandatory,
+                'mode' => $resolved->mode?->value,
+                'inherited' => $explicit === null,
+            ];
         }
 
         return $preferences;
@@ -120,7 +169,7 @@ final readonly class NotificationPreferenceManager
         ?NotificationContext $context = null,
     ): void {
         $this->assertContextAuthorized($context);
-        $this->assertModifiable($notificationKey, $channel);
+        $this->assertModifiable($notificationKey, $channel, $context);
         $this->store->set($this->notifiable, $notificationKey, $channel, false, $context);
     }
 
@@ -130,7 +179,7 @@ final readonly class NotificationPreferenceManager
         ?NotificationContext $context = null,
     ): void {
         $this->assertContextAuthorized($context);
-        $this->assertModifiable($notificationKey, $channel);
+        $this->assertModifiable($notificationKey, $channel, $context);
         $this->store->forget($this->notifiable, $notificationKey, $channel, $context);
     }
 
@@ -140,6 +189,7 @@ final readonly class NotificationPreferenceManager
         ?NotificationContext $context = null,
     ): ?bool {
         $this->assertContextAuthorized($context);
+        $this->assertSupported($notificationKey, $channel, $context);
 
         return $this->store->get($this->notifiable, $notificationKey, $channel, $context);
     }
@@ -150,6 +200,7 @@ final readonly class NotificationPreferenceManager
         ?NotificationContext $context = null,
     ): ResolvedPreference {
         $this->assertContextAuthorized($context);
+        $this->assertSupported($notificationKey, $channel, $context);
 
         return $this->resolver->resolve(
             $this->notifiable,
@@ -160,8 +211,23 @@ final readonly class NotificationPreferenceManager
         );
     }
 
-    private function assertModifiable(string $notificationKey, string $channel): void
+    private function assertModifiable(string $notificationKey, string $channel, ?NotificationContext $context): void
     {
+        $definition = $this->assertSupported($notificationKey, $channel, $context);
+
+        if (! $definition->isModifiableFor($channel)
+            || ($context !== null && $this->resolver->isEnforced($context, $notificationKey, $channel))) {
+            throw new LogicException(
+                "Channel [{$channel}] cannot be modified for notification type [{$notificationKey}].",
+            );
+        }
+    }
+
+    private function assertSupported(
+        string $notificationKey,
+        string $channel,
+        ?NotificationContext $context,
+    ): NotificationDefinition {
         $definition = $this->definition($notificationKey);
 
         if (! $definition->hasChannel($channel)) {
@@ -170,11 +236,13 @@ final readonly class NotificationPreferenceManager
             );
         }
 
-        if (! $definition->isModifiableFor($channel)) {
-            throw new LogicException(
-                "Channel [{$channel}] cannot be modified for notification type [{$notificationKey}].",
+        if (! $definition->supportsContext($context)) {
+            throw new InvalidArgumentException(
+                "Notification type [{$notificationKey}] does not support context type [{$context->type}].",
             );
         }
+
+        return $definition;
     }
 
     private function assertContextAuthorized(?NotificationContext $context): void

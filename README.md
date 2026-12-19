@@ -16,6 +16,18 @@ php artisan migrate
 
 Follow the [first notification guide](https://notificationcompass.evanschleret.ch/docs/getting-started/installation) to register a notification and test opt-in delivery.
 
+## Use the 2.1 settings API
+
+With the weekly digest registered, use a persisted recipient to save a partial update and read the resulting settings.
+
+```php
+$manager = $user->notificationPreferences();
+$manager->update(['weekly' => ['mail' => true]]);
+$settings = $manager->toArray();
+```
+
+Pass `false` to mute, `null` to reset or omit a channel to keep its value. Both methods accept an optional context as their last argument. Eloquent applies the batch in a transaction. Run `php artisan notificationcompass:validate` to check registered definitions before deploying.
+
 ## Documentation
 
 Read the [NotificationCompass documentation](https://notificationcompass.evanschleret.ch) for installation, concepts, configuration, API reference, and integration guides.

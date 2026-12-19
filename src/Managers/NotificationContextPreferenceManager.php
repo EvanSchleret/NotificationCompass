@@ -5,6 +5,7 @@ declare(strict_types=1);
 namespace NotificationCompass\Managers;
 
 use InvalidArgumentException;
+use NotificationCompass\Contracts\BulkNotificationContextPreferenceStore;
 use LogicException;
 use NotificationCompass\Contracts\MutableNotificationContextPreferenceStore;
 use NotificationCompass\Contracts\NotificationContextPolicyAuthorizer;
@@ -81,6 +82,9 @@ final readonly class NotificationContextPreferenceManager
     {
         $this->assertPolicyAuthorized($administrator, $context);
         $policies = [];
+        $indexed = $this->store instanceof BulkNotificationContextPreferenceStore
+            ? $this->store->indexed($context)
+            : null;
 
         foreach ($this->definitions->all() as $definition) {
             if (! $definition->supportsContext($context)) {
@@ -92,7 +96,9 @@ final readonly class NotificationContextPreferenceManager
                     context: $context,
                     definition: $definition,
                     channel: $channel,
-                    preference: $this->store->get($context, $definition->key, $channel),
+                    preference: $indexed === null
+                        ? $this->store->get($context, $definition->key, $channel)
+                        : ($indexed[$definition->key][$channel] ?? null),
                     mandatory: $definition->isMandatoryFor($channel),
                 );
             }
